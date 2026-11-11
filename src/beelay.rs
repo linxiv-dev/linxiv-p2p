@@ -2030,10 +2030,11 @@ async fn bind_stack_with(
         .context("binding iroh endpoint")?;
     let binding = DeviceBinding::create(identity, auth_identity);
     let (shared, blobs) = BeelayNode::prepare(endpoint.id(), auth, binding, data_dir).await?;
-    let (sync_proto, projects, access_check) = ShareNode::parts();
+    let (sync_proto, live, projects, access_check) = ShareNode::parts();
     let api_slot = crate::api::ApiSlot::default();
     let router = Router::builder(endpoint)
         .accept(crate::sync::ALPN, sync_proto)
+        .accept(crate::sync::LIVE_ALPN, live.clone())
         .accept(crate::api::ALPN, api_slot.clone())
         .accept(
             BEELAY_ALPN,
@@ -2049,7 +2050,14 @@ async fn bind_stack_with(
             },
         )
         .spawn();
-    let share = ShareNode::from_parts(router.clone(), projects, access_check, discovery, api_slot);
+    let share = ShareNode::from_parts(
+        router.clone(),
+        projects,
+        access_check,
+        discovery,
+        api_slot,
+        live,
+    );
     let beelay = BeelayNode::finish(router, shared, blobs).await?;
     Ok((share, beelay))
 }

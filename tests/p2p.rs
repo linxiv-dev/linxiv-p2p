@@ -128,3 +128,116 @@ async fn two_nodes_sync() -> Result<()> {
     host.shutdown().await?;
     Ok(())
 }
+
+fn put(node: &ShareNode, key: &'static str, value: &'static str) {
+    node.with_doc("proj", |d| {
+        d.transact(|tx| tx.put(ROOT, key, value))
+            .map(|_| ())
+            .unwrap();
+    })
+    .unwrap();
+}
+
+/// The next ephemeral message a peer sent, skipping this node's own.
+async fn next_remote(
+    rx: &mut tokio::sync::broadcast::Receiver<linxiv_p2p::LiveMessage>,
+) -> linxiv_p2p::LiveMessage {
+    loop {
+        let m = rx.recv().await.unwrap();
+        if m.is_remote() {
+            return m;
+        }
+    }
+}
+
+/// Polls until `cond` holds; a live edit that never lands fails here.
+async fn eventually(what: &str, cond: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+/// Live sessions stay open: edits made after the dial reach every peer with
+/// no re-join, and guests reach each other through the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_session_streams_edits_between_three_nodes() -> Result<()> {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir()?;
+    let mut nodes = Vec::new();
+    for name in ["host", "a", "b"] {
+        let identity = DeviceIdentity::load_or_generate(dir.path().join(name))?;
+        nodes.push(Arc::new(ShareNode::bind_local(&identity).await?));
+    }
+    let [host, a, b] = [nodes[0].clone(), nodes[1].clone(), nodes[2].clone()];
+
+    let mut doc = Automerge::new();
+    doc.transact(|tx| tx.put(ROOT, "title", "Live"))
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    host.register("proj", doc);
+    let ticket = host.ticket("proj")?;
+
+    let mut sessions = Vec::new();
+    for guest in [&a, &b] {
+        let (guest, ticket) = (guest.clone(), ticket.clone());
+        sessions.push(tokio::spawn(async move { guest.live(&ticket).await }));
+    }
+    let has = |node: &Arc<ShareNode>, key: &'static str| {
+        let node = node.clone();
+        move || node.doc("proj").is_some_and(|d| get_str(&d, key).is_some())
+    };
+    eventually("initial doc on a", has(&a, "title")).await;
+    eventually("initial doc on b", has(&b, "title")).await;
+    assert_eq!(host.live_peers("proj"), 2);
+    assert_eq!(a.live_peers("proj"), 1);
+
+    // Each edit lands after the sessions are up, on a different node.
+    put(&host, "from_host", "h");
+    eventually("host edit on a", has(&a, "from_host")).await;
+    put(&a, "from_a", "a");
+    eventually("guest edit on host", has(&host, "from_a")).await;
+    eventually("guest edit relayed to b", has(&b, "from_a")).await;
+    put(&b, "from_b", "b");
+    eventually("second guest edit relayed to a", has(&a, "from_b")).await;
+
+    // Ephemeral messages reach every other peer once, through the host, and
+    // never come back to the sender as remote.
+    let (mut on_host, mut on_a, mut on_b) =
+        (host.live_messages(), a.live_messages(), b.live_messages());
+    a.live_send("proj", b"cursor@3".to_vec());
+    let second = std::time::Duration::from_secs(5);
+    for rx in [&mut on_host, &mut on_b] {
+        let m = tokio::time::timeout(second, next_remote(rx)).await?;
+        assert_eq!(
+            (m.project_id.as_str(), &*m.bytes),
+            ("proj", &b"cursor@3"[..])
+        );
+    }
+    let own = on_a.recv().await?;
+    assert!(!own.is_remote());
+    let echo = tokio::time::timeout(std::time::Duration::from_millis(300), on_a.recv()).await;
+    assert!(echo.is_err(), "sender got its own message relayed back");
+
+    // Hanging up is dropping the future; the host notices.
+    sessions[1].abort();
+    let h = host.clone();
+    eventually("host sees b leave", move || h.live_peers("proj") == 1).await;
+
+    // Unregistering ends the remaining session from the host side.
+    assert!(host.unregister("proj"));
+    let res = tokio::time::timeout(std::time::Duration::from_secs(10), &mut sessions[0]).await;
+    assert!(res.expect("session ends").expect("no panic").is_err());
+    assert_eq!(a.live_peers("proj"), 0);
+
+    // A project the host no longer serves is a typed refusal.
+    let err = a.live(&ticket).await.unwrap_err();
+    assert!(matches!(err, linxiv_p2p::sync::JoinError::Refused), "{err}");
+
+    for node in [&host, &a, &b] {
+        node.shutdown().await?;
+    }
+    Ok(())
+}

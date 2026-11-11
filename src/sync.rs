@@ -25,6 +25,37 @@ use n0_error::{AnyError, Result, StackResultExt, StdResultExt, anyerr};
 /// ALPN for linXiv project-sync sessions.
 pub const ALPN: &[u8] = b"linxiv/sync/0";
 
+/// ALPN for live sessions: the same automerge sync, on a stream that stays open.
+pub const LIVE_ALPN: &[u8] = b"linxiv/live/0";
+
+/// Idle live sessions send an empty frame this often, well inside
+/// [`RECV_TIMEOUT`], so a silent peer reads as a dead one.
+const LIVE_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Live frames lead with a tag byte: a sync message, or an ephemeral one.
+const LIVE_SYNC: u8 = 0;
+const LIVE_EPHEMERAL: u8 = 1;
+
+/// Largest ephemeral payload relayed; bigger ones are dropped on receipt.
+const MAX_EPHEMERAL: usize = 16 * 1024;
+
+/// An ephemeral message on a project's live sessions: never stored, never
+/// merged. Presence and cursors ride here.
+#[derive(Debug, Clone)]
+pub struct LiveMessage {
+    pub project_id: String,
+    pub bytes: Arc<[u8]>,
+    // Session it arrived on; 0 for one sent from this node.
+    origin: u64,
+}
+
+impl LiveMessage {
+    /// True when a peer sent it, false for this node's own [`ShareNode::live_send`].
+    pub fn is_remote(&self) -> bool {
+        self.origin != 0
+    }
+}
+
 // vendor-edit: connection close code the host sends for an unknown/denied
 // project, so join() can tell a refusal from a transport failure.
 pub(crate) const REFUSED_CODE: u32 = 1;
@@ -426,6 +457,7 @@ pub struct ShareNode {
     // Remote Query Mode mount point, empty (refuse-all) until the headless
     // bin installs its handler via [`Self::set_api_protocol`].
     api_slot: crate::api::ApiSlot,
+    live: LiveProtocol,
 }
 
 impl ShareNode {
@@ -456,10 +488,11 @@ impl ShareNode {
             .bind()
             .await
             .context("binding iroh endpoint")?;
-        let (proto, projects, access_check) = Self::parts();
+        let (proto, live, projects, access_check) = Self::parts();
         let api_slot = crate::api::ApiSlot::default();
         let router = Router::builder(endpoint)
             .accept(ALPN, proto)
+            .accept(LIVE_ALPN, live.clone())
             .accept(crate::api::ALPN, api_slot.clone())
             .spawn();
         Ok(Self::from_parts(
@@ -468,19 +501,28 @@ impl ShareNode {
             access_check,
             discovery,
             api_slot,
+            live,
         ))
     }
 
     // vendor-edit: handler/state halves so bind_stack can mount plain sync on
     // a router shared with the beelay + blobs protocols.
-    pub(crate) fn parts() -> (SyncProtocol, Projects, AccessCheck) {
+    pub(crate) fn parts() -> (SyncProtocol, LiveProtocol, Projects, AccessCheck) {
         let projects = Projects::default();
         let access_check = AccessCheck::default();
         let proto = SyncProtocol {
             projects: projects.clone(),
             access_check: access_check.clone(),
         };
-        (proto, projects, access_check)
+        let live = LiveProtocol {
+            projects: projects.clone(),
+            access_check: AccessCheck::default(),
+            changed: Arc::new(tokio::sync::watch::channel(0).0),
+            peers: Arc::default(),
+            ephemeral: tokio::sync::broadcast::channel(256).0,
+            sessions: Arc::default(),
+        };
+        (proto, live, projects, access_check)
     }
 
     pub(crate) fn from_parts(
@@ -489,6 +531,7 @@ impl ShareNode {
         access_check: AccessCheck,
         discovery: bool,
         api_slot: crate::api::ApiSlot,
+        live: LiveProtocol,
     ) -> Self {
         Self {
             router,
@@ -496,6 +539,7 @@ impl ShareNode {
             access_check,
             discovery,
             api_slot,
+            live,
         }
     }
 
@@ -517,6 +561,12 @@ impl ShareNode {
         *self.access_check.0.lock().unwrap() = Some(check);
     }
 
+    /// Like [`Self::set_access_check`], for live sessions. Kept apart because
+    /// a live peer writes: admit only documents meant to be edited together.
+    pub fn set_live_access_check(&self, check: AccessCheckFn) {
+        *self.live.access_check.0.lock().unwrap() = Some(check);
+    }
+
     /// Installs the Remote Query Mode handler served at [`crate::api::ALPN`]. Until
     /// installed, every api connection is refused (the posture desktop nodes keep forever).
     pub fn set_api_protocol(&self, handler: impl Into<Box<dyn DynProtocolHandler>>) {
@@ -526,11 +576,96 @@ impl ShareNode {
     /// Registers (or replaces) a shared project document.
     pub fn register(&self, project_id: impl Into<String>, doc: Automerge) {
         self.projects.lock().unwrap().insert(project_id.into(), doc);
+        self.live.bump();
+    }
+
+    /// Drops a registered document; its live sessions end. `false` if unknown.
+    pub fn unregister(&self, project_id: &str) -> bool {
+        let known = self.projects.lock().unwrap().remove(project_id).is_some();
+        self.live.bump();
+        known
     }
 
     /// Runs `f` on the registered document. `None` if the project is unknown.
+    /// Wakes live sessions, which ship whatever `f` changed.
     pub fn with_doc<R>(&self, project_id: &str, f: impl FnOnce(&mut Automerge) -> R) -> Option<R> {
-        self.projects.lock().unwrap().get_mut(project_id).map(f)
+        let out = self.projects.lock().unwrap().get_mut(project_id).map(f);
+        self.live.bump();
+        out
+    }
+
+    /// Read-only [`Self::with_doc`]: wakes nobody.
+    pub fn read_doc<R>(&self, project_id: &str, f: impl FnOnce(&Automerge) -> R) -> Option<R> {
+        self.projects.lock().unwrap().get(project_id).map(f)
+    }
+
+    /// Ticks whenever a registered document may have changed (a
+    /// [`Self::with_doc`] call or a live peer's edit); says nothing about which.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.live.changed.subscribe()
+    }
+
+    /// Sends an ephemeral message to every live peer of a project. Dropped,
+    /// not queued, when nobody is connected or it exceeds 16 KiB.
+    pub fn live_send(&self, project_id: &str, bytes: Vec<u8>) {
+        if bytes.len() <= MAX_EPHEMERAL {
+            let _ = self.live.ephemeral.send(LiveMessage {
+                project_id: project_id.to_string(),
+                bytes: bytes.into(),
+                origin: 0,
+            });
+        }
+    }
+
+    /// Every ephemeral message crossing this node, own ones included (see
+    /// [`LiveMessage::is_remote`]). A slow reader skips messages, not blocks.
+    pub fn live_messages(&self) -> tokio::sync::broadcast::Receiver<LiveMessage> {
+        self.live.ephemeral.subscribe()
+    }
+
+    /// Open live sessions on a project, inbound and outbound.
+    pub fn live_peers(&self, project_id: &str) -> usize {
+        self.live
+            .peers
+            .lock()
+            .unwrap()
+            .get(project_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Dials the ticket's host and holds a live session open: edits flow both
+    /// ways as they land. Returns only when the session ends (`Err`, always);
+    /// drop the future to hang up, call again to reconnect.
+    pub async fn live(&self, ticket: &ShareTicket) -> Result<(), JoinError> {
+        self.projects
+            .lock()
+            .unwrap()
+            .entry(ticket.project_id.clone())
+            .or_default();
+        let conn = self
+            .router
+            .endpoint()
+            .connect(ticket.endpoint.endpoint_addr().clone(), LIVE_ALPN)
+            .await
+            .context("dialing live host")?;
+        let session = async {
+            let (mut send, mut recv) = conn.open_bi().await.std_context("opening live stream")?;
+            send_frame(&mut send, ticket.project_id.as_bytes()).await?;
+            self.live
+                .session(&ticket.project_id, &mut send, &mut recv)
+                .await
+        };
+        let res = session.await;
+        match (res, conn.close_reason()) {
+            (Ok(()), _) => Ok(()),
+            (Err(_), Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)))
+                if c.error_code == REFUSED_CODE.into() =>
+            {
+                Err(JoinError::Refused)
+            }
+            (Err(e), _) => Err(JoinError::Other(e)),
+        }
     }
 
     /// A snapshot (fork) of the registered document. `None` if unknown.
@@ -668,6 +803,165 @@ impl ProtocolHandler for SyncProtocol {
         conn.closed().await;
         Ok(())
     }
+}
+
+// --- live sessions ---------------------------------------------------------
+
+/// Serves [`LIVE_ALPN`]: shares the sync registry, with its own access check
+/// and the change tick that wakes every open session.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveProtocol {
+    projects: Projects,
+    access_check: AccessCheck,
+    changed: Arc<tokio::sync::watch::Sender<u64>>,
+    peers: Arc<Mutex<HashMap<String, usize>>>,
+    ephemeral: tokio::sync::broadcast::Sender<LiveMessage>,
+    // Source of session ids, so a relayed message skips the session it came in on.
+    sessions: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ProtocolHandler for LiveProtocol {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let project_id = recv_frame(&mut recv)
+            .await?
+            .ok_or_else(|| anyerr!("initiator sent empty project id"))?;
+        let project_id = String::from_utf8(project_id).map_err(AcceptError::from_err)?;
+        if !self.access_check.allows(conn.remote_id(), &project_id)
+            || !self.projects.lock().unwrap().contains_key(&project_id)
+        {
+            conn.close(REFUSED_CODE.into(), b"refused");
+            return Ok(());
+        }
+        // An ended session is routine (peer left, doc unregistered), not a
+        // handler fault.
+        let _ = self.session(&project_id, &mut send, &mut recv).await;
+        conn.close(0u32.into(), b"live over");
+        Ok(())
+    }
+}
+
+impl LiveProtocol {
+    fn bump(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// One live session, symmetric for both ends: a writer that ships sync
+    /// messages on every change tick and a reader that applies the peer's.
+    /// Runs until the stream breaks or the project is unregistered.
+    // ponytail: every admitted peer may write; role-gate here (viewers get the
+    // reader half dropped) when live docs go behind keyhive.
+    async fn session(
+        &self,
+        project_id: &str,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+    ) -> Result<()> {
+        struct Peer<'a>(&'a LiveProtocol, &'a str);
+        impl Drop for Peer<'_> {
+            fn drop(&mut self) {
+                let mut peers = self.0.peers.lock().unwrap();
+                if let Some(n) = peers.get_mut(self.1) {
+                    *n -= 1;
+                    if *n == 0 {
+                        peers.remove(self.1);
+                    }
+                }
+                drop(peers);
+                self.0.bump();
+            }
+        }
+        *self
+            .peers
+            .lock()
+            .unwrap()
+            .entry(project_id.to_string())
+            .or_default() += 1;
+        let _peer = Peer(self, project_id);
+        self.bump();
+        let me = 1 + self
+            .sessions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut ephemeral = self.ephemeral.subscribe();
+
+        // Lock order: projects, then state. Neither is held across an await.
+        let state = Mutex::new(sync::State::new());
+        let gone = || anyerr!("project {project_id} is not registered");
+        let mut ticks = self.changed.subscribe();
+        let writer = async {
+            loop {
+                // Mark the tick seen first: a change landing mid-drain re-wakes us.
+                ticks.borrow_and_update();
+                loop {
+                    let msg = {
+                        let projects = self.projects.lock().unwrap();
+                        let doc = projects.get(project_id).ok_or_else(gone)?;
+                        doc.generate_sync_message(&mut state.lock().unwrap())
+                    };
+                    match msg {
+                        Some(msg) => send_tagged(send, LIVE_SYNC, &msg.encode()).await?,
+                        None => break,
+                    }
+                }
+                tokio::select! {
+                    tick = ticks.changed() => {
+                        tick.map_err(|_| anyerr!("node shut down"))?;
+                    }
+                    // Relay: everything on this project except what this
+                    // session itself brought in.
+                    msg = ephemeral.recv() => match msg {
+                        Ok(m) if m.project_id == project_id && m.origin != me => {
+                            send_tagged(send, LIVE_EPHEMERAL, &m.bytes).await?;
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(_) => return Err(anyerr!("node shut down")),
+                    },
+                    _ = tokio::time::sleep(LIVE_KEEPALIVE) => send_frame(send, &[]).await?,
+                }
+            }
+        };
+        let reader = async {
+            loop {
+                // An empty frame is a keepalive.
+                let Some(buf) = recv_frame(recv).await? else {
+                    continue;
+                };
+                let (tag, body) = (buf[0], &buf[1..]);
+                if tag == LIVE_EPHEMERAL {
+                    if body.len() <= MAX_EPHEMERAL {
+                        let _ = self.ephemeral.send(LiveMessage {
+                            project_id: project_id.to_string(),
+                            bytes: body.into(),
+                            origin: me,
+                        });
+                    }
+                    continue;
+                }
+                if tag != LIVE_SYNC {
+                    return Err(anyerr!("unknown live frame tag {tag}"));
+                }
+                let msg = sync::Message::decode(body).std_context("decoding sync message")?;
+                {
+                    let mut projects = self.projects.lock().unwrap();
+                    let doc = projects.get_mut(project_id).ok_or_else(gone)?;
+                    doc.receive_sync_message(&mut state.lock().unwrap(), msg)
+                        .std_context("applying sync message")?;
+                }
+                self.bump();
+            }
+        };
+        tokio::select! {
+            r = writer => r,
+            r = reader => r,
+        }
+    }
+}
+
+async fn send_tagged(send: &mut SendStream, tag: u8, body: &[u8]) -> Result<()> {
+    let mut frame = Vec::with_capacity(1 + body.len());
+    frame.push(tag);
+    frame.extend_from_slice(body);
+    send_frame(send, &frame).await
 }
 
 // --- lockstep automerge sync -----------------------------------------------

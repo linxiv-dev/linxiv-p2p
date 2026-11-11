@@ -8,7 +8,10 @@ pub use api::{
     ALPN as API_ALPN, ApiClientError, ApiHandlerFn, ApiProtocol, ApiResponse, ApiSlot, ByteLane,
     KnockLogFn, MaxRequestFn, MemberCheckFn, NodeAddress, TransferLogFn, TransferOutcome,
 };
-pub use sync::{ALPN, AccessCheckFn, CustomRelay, DeviceIdentity, ShareNode, ShareTicket};
+pub use sync::{
+    ALPN, AccessCheckFn, CustomRelay, DeviceIdentity, LIVE_ALPN, LiveMessage, ShareNode,
+    ShareTicket,
+};
 
 // Remote Query Mode gives app crates protocol handlers to mount
 // ([`ShareNode::set_api_protocol`]), a [`NodeAddress`] to mint, and a client

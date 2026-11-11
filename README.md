@@ -11,7 +11,7 @@ Beelay encrypted sync. The full protocol stack is implemented and tested
 
 | Module | Flag | What |
 |---|---|---|
-| `sync` | (default) | Persistent device identity, ALPN `linxiv/sync/0`, pasteable share tickets, plain automerge sync. Ship-quality fallback path. |
+| `sync` | (default) | Persistent device identity, ALPN `linxiv/sync/0`, pasteable share tickets, plain automerge sync. Ship-quality fallback path. Also ALPN `linxiv/live/0`: the same sync on a stream that stays open (`ShareNode::live`), for real-time editing, plus an ephemeral message lane (`live_send` / `live_messages`) for cursors. |
 | `auth` | `auth-keyhive` | keyhive_core 0.5.0: per-project groups, signed delegations (`Role::{Relay,Read,Edit,Admin}`), revocation + PCS rotation, dual cross-signed device keys, access-check hook. |
 | `beelay` | `sync-beelay` | beelay-core alpha moves keyhive-encrypted automerge changes as opaque commits over iroh, plus an iroh-blobs path for encrypted file transfer. |
 
