@@ -25,7 +25,7 @@ use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{AuthIdentity, MemberId, ProjectAuth, Role};
-use crate::live_seal::{LiveSealer, Opened, Payload};
+use crate::live_seal::{LiveSealer, Opened, Payload, Rejected};
 
 /// Payloads above this are split, leaving room for the seal inside one
 /// ephemeral message.
@@ -72,6 +72,13 @@ pub struct Output {
     /// Frames to send on the lane, in order.
     pub frames: Vec<Vec<u8>>,
     pub events: Vec<Event>,
+    /// Set when the frame yielded a payload: its sender is, right now, a
+    /// member, and whoever delivered the frame spoke for it. A host uses
+    /// this as proof that a session belongs to a member.
+    pub verified: Option<MemberId>,
+    /// Set when the frame was dropped, with why. `NotMember` means a validly
+    /// signed frame from someone with no role: an outsider or a revoked member.
+    pub rejected: Option<Rejected>,
 }
 
 struct Peer {
@@ -260,8 +267,13 @@ impl SecureLive {
                 out.frames.extend(answer);
                 return out;
             }
-            Opened::NotForUs | Opened::Rejected(_) => return out,
+            Opened::NotForUs => return out,
+            Opened::Rejected(why) => {
+                out.rejected = Some(why);
+                return out;
+            }
         };
+        out.verified = payloads.first().map(|p| p.sender);
         for payload in payloads {
             // A send failure here is a keyhive failure; the next hello retries.
             let _ = self.handle(auth, payload, &mut out).await;

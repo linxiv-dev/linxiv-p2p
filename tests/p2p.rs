@@ -129,6 +129,79 @@ async fn two_nodes_sync() -> Result<()> {
     Ok(())
 }
 
+/// A peer that dials a project's read-only name follows it live; what it
+/// writes stays on its own device, and the lane settles regardless.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_alias_follows_but_cannot_write() -> Result<()> {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir()?;
+    let mut nodes = Vec::new();
+    for name in ["host", "viewer", "editor"] {
+        let identity = DeviceIdentity::load_or_generate(dir.path().join(name))?;
+        nodes.push(Arc::new(ShareNode::bind_local(&identity).await?));
+    }
+    let [host, viewer, editor] = [nodes[0].clone(), nodes[1].clone(), nodes[2].clone()];
+    let mut doc = Automerge::new();
+    doc.transact(|tx| tx.put(ROOT, "title", "Live"))
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    host.register("proj", doc);
+    assert!(host.live_alias_ticket("look").is_err());
+    host.live_read_only_alias("look", "proj");
+    let (view, edit) = (host.live_alias_ticket("look")?, host.ticket("proj")?);
+    assert_eq!(view.project_id(), "look");
+
+    let mut tasks = Vec::new();
+    for (node, ticket) in [(&viewer, &view), (&editor, &edit)] {
+        let (node, ticket) = (node.clone(), ticket.clone());
+        tasks.push(tokio::spawn(async move { node.live(&ticket).await }));
+    }
+    let key = |node: &Arc<ShareNode>, id: &'static str, key: &'static str| {
+        let node = node.clone();
+        move || node.doc(id).is_some_and(|d| get_str(&d, key).is_some())
+    };
+    eventually("viewer has the doc", key(&viewer, "look", "title")).await;
+    eventually("editor has the doc", key(&editor, "proj", "title")).await;
+
+    // The viewer writes anyway (a modified client would): nobody else sees it.
+    viewer.with_doc("look", |d| {
+        d.transact(|tx| tx.put(ROOT, "graffiti", "x"))
+            .map(|_| ())
+            .unwrap()
+    });
+    // An editor's write reaches host and viewer; so does the host's.
+    editor.with_doc("proj", |d| {
+        d.transact(|tx| tx.put(ROOT, "from_editor", "e"))
+            .map(|_| ())
+            .unwrap()
+    });
+    eventually("editor's write on host", key(&host, "proj", "from_editor")).await;
+    eventually(
+        "editor's write on viewer",
+        key(&viewer, "look", "from_editor"),
+    )
+    .await;
+    put(&host, "from_host", "h");
+    eventually("host's write on viewer", key(&viewer, "look", "from_host")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    for (node, id) in [(&host, "proj"), (&editor, "proj")] {
+        assert!(get_str(&node.doc(id).unwrap(), "graffiti").is_none());
+    }
+    // Ephemeral messages still flow from a viewer (its cursor).
+    let mut on_host = host.live_messages();
+    viewer.live_send("look", b"cursor".to_vec());
+    let m =
+        tokio::time::timeout(std::time::Duration::from_secs(5), next_remote(&mut on_host)).await?;
+    assert_eq!((m.project_id.as_str(), &*m.bytes), ("proj", &b"cursor"[..]));
+
+    for task in tasks {
+        task.abort();
+    }
+    for node in [&host, &viewer, &editor] {
+        node.shutdown().await?;
+    }
+    Ok(())
+}
+
 fn put(node: &ShareNode, key: &'static str, value: &'static str) {
     node.with_doc("proj", |d| {
         d.transact(|tx| tx.put(ROOT, key, value))
@@ -220,6 +293,40 @@ async fn live_session_streams_edits_between_three_nodes() -> Result<()> {
     assert!(!own.is_remote());
     let echo = tokio::time::timeout(std::time::Duration::from_millis(300), on_a.recv()).await;
     assert!(echo.is_err(), "sender got its own message relayed back");
+
+    // The host can end one session on purpose. That peer is told so (not
+    // just cut off), is turned away if it dials straight back, and the
+    // other peer is untouched.
+    let c_identity = DeviceIdentity::load_or_generate(dir.path().join("c"))?;
+    let c = Arc::new(ShareNode::bind_local(&c_identity).await?);
+    let c_session = tokio::spawn({
+        let (c, ticket) = (c.clone(), ticket.clone());
+        async move { c.live(&ticket).await }
+    });
+    let h = host.clone();
+    eventually("third guest connected", move || h.live_peers("proj") == 3).await;
+    let newest = host
+        .live_sessions("proj")
+        .into_iter()
+        .filter(|s| s.inbound)
+        .max_by_key(|s| s.id)
+        .unwrap();
+    assert!(host.live_kick(newest.id));
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), c_session).await??;
+    assert!(
+        matches!(ended, Err(linxiv_p2p::sync::JoinError::Kicked)),
+        "{ended:?}"
+    );
+    assert!(matches!(
+        c.live(&ticket).await,
+        Err(linxiv_p2p::sync::JoinError::Kicked)
+    ));
+    assert_eq!(host.live_peers("proj"), 2);
+    assert!(!host.live_kick(newest.id), "already gone");
+    // A node cannot kick its own outbound session.
+    let outbound = a.live_sessions("proj");
+    assert!(outbound.len() == 1 && !outbound[0].inbound && !a.live_kick(outbound[0].id));
+    c.shutdown().await?;
 
     // Hanging up is dropping the future; the host notices.
     sessions[1].abort();

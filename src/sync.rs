@@ -55,11 +55,40 @@ impl LiveMessage {
     pub fn is_remote(&self) -> bool {
         self.origin != 0
     }
+
+    /// The session it arrived on (see [`ShareNode::live_sessions`]); 0 when local.
+    pub fn session(&self) -> u64 {
+        self.origin
+    }
+}
+
+/// One open live session, as [`ShareNode::live_sessions`] reports it.
+#[derive(Debug, Clone)]
+pub struct LiveSession {
+    pub id: u64,
+    pub since: std::time::Instant,
+    /// The peer dialed us; false for our own dial to a host.
+    pub inbound: bool,
+}
+
+#[derive(Debug)]
+struct SessionEntry {
+    project: String,
+    since: std::time::Instant,
+    inbound: bool,
+    kick: Arc<tokio::sync::Notify>,
 }
 
 // vendor-edit: connection close code the host sends for an unknown/denied
 // project, so join() can tell a refusal from a transport failure.
 pub(crate) const REFUSED_CODE: u32 = 1;
+
+/// Close code for a live session the host ended on purpose: the peer is no
+/// longer welcome on this project, and should not simply dial back.
+pub(crate) const KICKED_CODE: u32 = 2;
+
+/// How long a kicked endpoint is turned away at the door.
+const KICK_BAN: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Largest accepted sync frame.
 //Chosen limitation: 64 MiB cap on untrusted frame lengths; raise if project docs outgrow it.
@@ -522,6 +551,9 @@ impl ShareNode {
             peers: Arc::default(),
             ephemeral: tokio::sync::broadcast::channel(256).0,
             sessions: Arc::default(),
+            open: Arc::default(),
+            banned: Arc::default(),
+            read_only: Arc::default(),
         };
         (proto, live, projects, access_check)
     }
@@ -624,6 +656,64 @@ impl ShareNode {
         self.live.ephemeral.subscribe()
     }
 
+    /// Gives a registered project a second, read-only name. A peer that
+    /// dials `alias` follows the project live, and anything it tries to
+    /// write is discarded here. The alias is a separate capability: knowing
+    /// it reveals nothing about the project's own id.
+    pub fn live_read_only_alias(&self, alias: impl Into<String>, project_id: impl Into<String>) {
+        self.live
+            .read_only
+            .lock()
+            .unwrap()
+            .insert(alias.into(), project_id.into());
+    }
+
+    /// Withdraws a read-only name; sessions already open on it run on.
+    pub fn live_drop_alias(&self, alias: &str) {
+        self.live.read_only.lock().unwrap().remove(alias);
+    }
+
+    /// A pasteable invite to follow a project through its read-only `alias`.
+    pub fn live_alias_ticket(&self, alias: &str) -> Result<ShareTicket> {
+        if !self.live.read_only.lock().unwrap().contains_key(alias) {
+            return Err(anyerr!("no read-only alias {alias}"));
+        }
+        let mut addr = self.router.endpoint().addr();
+        if self.discovery {
+            addr = relay_only(addr);
+        }
+        Ok(ShareTicket::new(addr, alias))
+    }
+
+    /// The open live sessions on a project.
+    pub fn live_sessions(&self, project_id: &str) -> Vec<LiveSession> {
+        self.live
+            .open
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| s.project == project_id)
+            .map(|(id, s)| LiveSession {
+                id: *id,
+                since: s.since,
+                inbound: s.inbound,
+            })
+            .collect()
+    }
+
+    /// Ends one inbound session and turns its endpoint away for a minute.
+    /// The peer sees a deliberate close ([`JoinError::Kicked`]), not a
+    /// dropped connection. `false` if the session is already gone.
+    pub fn live_kick(&self, session: u64) -> bool {
+        match self.live.open.lock().unwrap().get(&session) {
+            Some(entry) if entry.inbound => {
+                entry.kick.notify_one();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Open live sessions on a project, inbound and outbound.
     pub fn live_peers(&self, project_id: &str) -> usize {
         self.live
@@ -654,8 +744,9 @@ impl ShareNode {
             let (mut send, mut recv) = conn.open_bi().await.std_context("opening live stream")?;
             send_frame(&mut send, ticket.project_id.as_bytes()).await?;
             self.live
-                .session(&ticket.project_id, &mut send, &mut recv)
+                .session(&ticket.project_id, &mut send, &mut recv, false, false)
                 .await
+                .0
         };
         let res = session.await;
         match (res, conn.close_reason()) {
@@ -664,6 +755,11 @@ impl ShareNode {
                 if c.error_code == REFUSED_CODE.into() =>
             {
                 Err(JoinError::Refused)
+            }
+            (Err(_), Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)))
+                if c.error_code == KICKED_CODE.into() =>
+            {
+                Err(JoinError::Kicked)
             }
             (Err(e), _) => Err(JoinError::Other(e)),
         }
@@ -754,6 +850,9 @@ impl ShareNode {
 pub enum JoinError {
     /// The host answered but refuses to serve this project.
     Refused,
+    /// The host ended a live session on purpose, or is turning this device
+    /// away after doing so. Dialing straight back will get the same.
+    Kicked,
     Other(AnyError),
 }
 
@@ -761,6 +860,7 @@ impl fmt::Display for JoinError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             JoinError::Refused => write!(f, "host refused: share unknown or access denied"),
+            JoinError::Kicked => write!(f, "host removed this device from the session"),
             JoinError::Other(e) => e.fmt(f),
         }
     }
@@ -819,6 +919,12 @@ pub(crate) struct LiveProtocol {
     ephemeral: tokio::sync::broadcast::Sender<LiveMessage>,
     // Source of session ids, so a relayed message skips the session it came in on.
     sessions: Arc<std::sync::atomic::AtomicU64>,
+    // Every open session, so one can be listed and ended.
+    open: Arc<Mutex<HashMap<u64, SessionEntry>>>,
+    // Endpoints kicked from a project, and when.
+    banned: Arc<Mutex<HashMap<(String, EndpointId), std::time::Instant>>>,
+    // Read-only names for projects: alias -> project.
+    read_only: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl ProtocolHandler for LiveProtocol {
@@ -827,17 +933,45 @@ impl ProtocolHandler for LiveProtocol {
         let project_id = recv_frame(&mut recv)
             .await?
             .ok_or_else(|| anyerr!("initiator sent empty project id"))?;
-        let project_id = String::from_utf8(project_id).map_err(AcceptError::from_err)?;
-        if !self.access_check.allows(conn.remote_id(), &project_id)
+        let asked = String::from_utf8(project_id).map_err(AcceptError::from_err)?;
+        // The peer may have dialed a read-only name for the project.
+        let alias = self.read_only.lock().unwrap().get(&asked).cloned();
+        let (project_id, read_only) = match alias {
+            Some(project) => (project, true),
+            None => (asked.clone(), false),
+        };
+        // The access check judges the name that was asked for.
+        if !self.access_check.allows(conn.remote_id(), &asked)
             || !self.projects.lock().unwrap().contains_key(&project_id)
         {
             conn.close(REFUSED_CODE.into(), b"refused");
             return Ok(());
         }
+        let ban = (project_id.clone(), conn.remote_id());
+        {
+            let mut banned = self.banned.lock().unwrap();
+            banned.retain(|_, at| at.elapsed() < KICK_BAN);
+            if banned.contains_key(&ban) {
+                conn.close(KICKED_CODE.into(), b"kicked");
+                return Ok(());
+            }
+        }
         // An ended session is routine (peer left, doc unregistered), not a
         // handler fault.
-        let _ = self.session(&project_id, &mut send, &mut recv).await;
-        conn.close(0u32.into(), b"live over");
+        let (_, kicked) = self
+            .session(&project_id, &mut send, &mut recv, true, read_only)
+            .await;
+        if kicked {
+            self.banned
+                .lock()
+                .unwrap()
+                .insert(ban, std::time::Instant::now());
+            conn.close(KICKED_CODE.into(), b"kicked");
+            // Let the close reach the peer before the connection is dropped.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+        } else {
+            conn.close(0u32.into(), b"live over");
+        }
         Ok(())
     }
 }
@@ -852,15 +986,19 @@ impl LiveProtocol {
     /// Runs until the stream breaks or the project is unregistered.
     // ponytail: every admitted peer may write; role-gate here (viewers get the
     // reader half dropped) when live docs go behind keyhive.
+    /// The flag is true when the session ended because it was kicked.
     async fn session(
         &self,
         project_id: &str,
         send: &mut SendStream,
         recv: &mut RecvStream,
-    ) -> Result<()> {
-        struct Peer<'a>(&'a LiveProtocol, &'a str);
+        inbound: bool,
+        read_only: bool,
+    ) -> (Result<()>, bool) {
+        struct Peer<'a>(&'a LiveProtocol, &'a str, u64);
         impl Drop for Peer<'_> {
             fn drop(&mut self) {
+                self.0.open.lock().unwrap().remove(&self.2);
                 let mut peers = self.0.peers.lock().unwrap();
                 if let Some(n) = peers.get_mut(self.1) {
                     *n -= 1;
@@ -878,11 +1016,21 @@ impl LiveProtocol {
             .unwrap()
             .entry(project_id.to_string())
             .or_default() += 1;
-        let _peer = Peer(self, project_id);
-        self.bump();
         let me = 1 + self
             .sessions
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let kick = Arc::new(tokio::sync::Notify::new());
+        self.open.lock().unwrap().insert(
+            me,
+            SessionEntry {
+                project: project_id.to_string(),
+                since: std::time::Instant::now(),
+                inbound,
+                kick: kick.clone(),
+            },
+        );
+        let _peer = Peer(self, project_id, me);
+        self.bump();
         let mut ephemeral = self.ephemeral.subscribe();
 
         // Lock order: projects, then state. Neither is held across an await.
@@ -941,10 +1089,24 @@ impl LiveProtocol {
                 if tag != LIVE_SYNC {
                     return Err(anyerr!("unknown live frame tag {tag}"));
                 }
-                let msg = sync::Message::decode(body).std_context("decoding sync message")?;
+                let mut msg = sync::Message::decode(body).std_context("decoding sync message")?;
                 {
+                    use automerge::ReadDoc as _;
                     let mut projects = self.projects.lock().unwrap();
                     let doc = projects.get_mut(project_id).ok_or_else(gone)?;
+                    if read_only {
+                        // The peer may say what it has, not change the doc.
+                        msg.changes = Vec::<Vec<u8>>::new().into();
+                        // Heads we lack are its own edits, which we will
+                        // never take; left in, sync could never settle.
+                        if msg
+                            .heads
+                            .iter()
+                            .any(|h| doc.get_change_by_hash(h).is_none())
+                        {
+                            msg.heads = doc.get_heads();
+                        }
+                    }
                     doc.receive_sync_message(&mut state.lock().unwrap(), msg)
                         .std_context("applying sync message")?;
                 }
@@ -952,8 +1114,9 @@ impl LiveProtocol {
             }
         };
         tokio::select! {
-            r = writer => r,
-            r = reader => r,
+            r = writer => (r, false),
+            r = reader => (r, false),
+            _ = kick.notified() => (Err(anyerr!("session kicked")), true),
         }
     }
 }

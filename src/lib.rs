@@ -9,8 +9,8 @@ pub use api::{
     KnockLogFn, MaxRequestFn, MemberCheckFn, NodeAddress, TransferLogFn, TransferOutcome,
 };
 pub use sync::{
-    ALPN, AccessCheckFn, CustomRelay, DeviceIdentity, LIVE_ALPN, LiveMessage, ShareNode,
-    ShareTicket,
+    ALPN, AccessCheckFn, CustomRelay, DeviceIdentity, LIVE_ALPN, LiveMessage, LiveSession,
+    ShareNode, ShareTicket,
 };
 
 // Remote Query Mode gives app crates protocol handlers to mount
