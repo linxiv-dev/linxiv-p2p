@@ -112,6 +112,17 @@ fn encode(frame: &Frame) -> Vec<u8> {
     out
 }
 
+/// Seals bytes for storage under a device-local key (the key-store DEK), so
+/// an encrypted document is not left in the clear on disk.
+pub fn seal_at_rest(key: &[u8; 32], plain: &[u8]) -> Vec<u8> {
+    seal(key, plain)
+}
+
+/// Inverse of [`seal_at_rest`]; `None` for a wrong key or damaged bytes.
+pub fn open_at_rest(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
+    unseal(key, sealed).ok()
+}
+
 /// True for bytes that claim to be a sealed frame.
 pub fn is_sealed(bytes: &[u8]) -> bool {
     bytes.first() == Some(&MAGIC)
