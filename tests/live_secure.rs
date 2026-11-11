@@ -132,6 +132,92 @@ async fn eventually(what: &str, cond: impl Fn() -> bool) {
     panic!("timed out waiting for: {what}");
 }
 
+/// Waits until the relay has seen no new frame for half a second; fails if
+/// the lane never settles.
+async fn quiet(seen: &Arc<Mutex<Vec<Vec<u8>>>>) {
+    for _ in 0..40 {
+        let before = seen.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if seen.lock().unwrap().len() == before {
+            return;
+        }
+    }
+    panic!("the lane kept chattering");
+}
+
+/// Hands `frames` from one engine to another and back until both fall
+/// silent: the pipe, minus the network.
+async fn shuttle(from: &Member, to: &Member, frames: Vec<Vec<u8>>) {
+    let (mut from, mut to, mut frames) = (from, to, frames);
+    for _ in 0..50 {
+        if frames.is_empty() {
+            return;
+        }
+        let mut replies = Vec::new();
+        for frame in &frames {
+            replies.extend(to.live.receive(&to.auth, frame).await.frames);
+        }
+        (from, to, frames) = (to, from, replies);
+    }
+    panic!("two engines never fell silent");
+}
+
+/// A broadcast that never arrives leaves a gap; the next one that does makes
+/// the receiver ask its sender, and the pair level up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missed_broadcast_is_repaired() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (alice, _) = Member::new(dir.path(), "alice").await?;
+    let (bob, _) = Member::new(dir.path(), "bob").await?;
+    alice.auth.create_project("proj").await?;
+    admit(&alice, &bob, Role::Edit).await?;
+    shuttle(&alice, &bob, alice.live.hello(&alice.auth).await?).await;
+    assert_eq!(bob.live.peers(), vec![alice.id]);
+
+    let edit = |text: &'static str| {
+        alice.live.edit(|doc| {
+            doc.transact(|tx| {
+                let obj = match tx.get(ROOT, "text")? {
+                    Some((_, obj)) => obj,
+                    None => tx.put_object(ROOT, "text", ObjType::Text)?,
+                };
+                let len = tx.length(&obj);
+                tx.splice_text(&obj, len, 0, text)
+            })
+            .map(|_| ())
+            .unwrap()
+        })
+    };
+    edit("first ");
+    let lost = alice.live.flush(&alice.auth).await?;
+    assert!(!lost.is_empty());
+    edit("second");
+    let arrives = alice.live.flush(&alice.auth).await?;
+    // Only the second broadcast gets through. It builds on the first.
+    shuttle(&alice, &bob, arrives).await;
+    assert_eq!(bob.text(), "first second");
+
+    // The same repair runs on a hello, for a loss nothing later reveals.
+    edit(" third");
+    drop(alice.live.flush(&alice.auth).await?);
+    assert_eq!(bob.text(), "first second");
+    shuttle(&alice, &bob, alice.live.hello(&alice.auth).await?).await;
+    assert_eq!(bob.text(), "first second third");
+
+    // Level again: a broadcast is taken in silence, with nothing sent back.
+    edit(" fourth");
+    let mut replies = 0;
+    for frame in alice.live.flush(&alice.auth).await? {
+        replies += bob.live.receive(&bob.auth, &frame).await.frames.len();
+    }
+    assert_eq!(bob.text(), "first second third fourth");
+    assert_eq!(
+        replies, 0,
+        "a broadcast that applies cleanly needs no answer"
+    );
+    Ok(())
+}
+
 /// Holds for a while: the thing must not happen.
 async fn never(what: &str, cond: impl Fn() -> bool) {
     for _ in 0..40 {
@@ -219,6 +305,20 @@ async fn members_sync_through_a_relay_that_cannot_read() -> Result<()> {
         alice.text() == bob.text() && bob.text() == carol.text()
     })
     .await;
+
+    // One edit is one frame on the lane, however many members there are.
+    quiet(&seen).await;
+    let before = seen.lock().unwrap().len();
+    alice.type_text("+").await;
+    for member in [&bob, &carol] {
+        eventually("the one frame landed", || member.text().ends_with('+')).await;
+    }
+    quiet(&seen).await;
+    let frames = seen.lock().unwrap().len() - before;
+    assert_eq!(
+        frames, 1,
+        "an edit should cost one frame, not one per member"
+    );
     let agreed = alice.text();
 
     // A reader can follow but not write: its edit stays on its own device.
@@ -228,18 +328,8 @@ async fn members_sync_through_a_relay_that_cannot_read() -> Result<()> {
     })
     .await;
     assert_eq!(alice.text(), agreed);
-    // And it does not leave the editors asking for it forever: once the
-    // exchange has settled, the lane is silent.
-    let mut quiet = false;
-    for _ in 0..20 {
-        let before = seen.lock().unwrap().len();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        quiet = seen.lock().unwrap().len() == before;
-        if quiet {
-            break;
-        }
-    }
-    assert!(quiet, "sync kept chattering after a reader's edit");
+    // And it does not leave the editors asking for it forever.
+    quiet(&seen).await;
 
     // Ephemeral payloads arrive sealed, with a verified sender.
     alice.send(

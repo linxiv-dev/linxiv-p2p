@@ -3,10 +3,11 @@
 //! session's ephemeral lane.
 //!
 //! The lane is a broadcast that the host relays without reading, so the host
-//! needs no key and need not be a member. Members find each other with a
-//! sealed hello, then run ordinary automerge sync pairwise; a late joiner
-//! catches up and a keystroke propagates by the same mechanism. Edits from a
-//! member without the Edit role are discarded on receipt.
+//! needs no key and need not be a member. An edit goes out once, as its raw
+//! changes, to everyone. Automerge sync between two members is kept for
+//! what a broadcast cannot do: catching a member up when it says hello, and
+//! repairing a gap when a broadcast was missed. Edits from a member without
+//! the Edit role are discarded on receipt.
 //!
 //! [`SecureLive`] does no I/O. Feed it frames from the lane and send what it
 //! hands back.
@@ -41,8 +42,10 @@ enum Wire {
     /// "I am here." `session` changes when the sender restarts, which tells
     /// peers to forget what they believed it had.
     Hello { session: Session },
-    /// One automerge sync message, for `to` alone.
+    /// One automerge sync message, for `to` alone: catch-up and repair.
     Sync { to: [u8; 32], msg: Vec<u8> },
+    /// An edit, as the automerge changes it made, for everyone at once.
+    Changes(Vec<Vec<u8>>),
     /// Not part of the document: presence, cursors.
     Ephemeral(Vec<u8>),
     /// A slice of a payload too big for one message.
@@ -91,6 +94,8 @@ pub struct SecureLive {
     me: MemberId,
     session: Session,
     doc: Mutex<Automerge>,
+    /// Changes made by [`Self::edit`] and not yet broadcast.
+    outgoing: Mutex<Vec<Vec<u8>>>,
     peers: Mutex<HashMap<[u8; 32], Peer>>,
     /// One split payload in flight per sender.
     assembling: Mutex<HashMap<[u8; 32], Assembly>>,
@@ -112,6 +117,7 @@ impl SecureLive {
             me: identity.member_id(),
             session: rand::thread_rng().r#gen(),
             doc: Mutex::new(doc),
+            outgoing: Mutex::default(),
             peers: Mutex::default(),
             assembling: Mutex::default(),
         }
@@ -129,7 +135,17 @@ impl SecureLive {
 
     /// Changes the document. Follow with [`Self::flush`] to tell peers.
     pub fn edit<R>(&self, f: impl FnOnce(&mut Automerge) -> R) -> R {
-        f(&mut self.doc.lock().unwrap())
+        // Lock order: doc, then outgoing.
+        let mut doc = self.doc.lock().unwrap();
+        let before = doc.get_heads();
+        let out = f(&mut doc);
+        // Exactly what `f` added: nothing from a peer can land mid-call.
+        let made = doc.get_changes(&before);
+        self.outgoing
+            .lock()
+            .unwrap()
+            .extend(made.iter().map(|c| c.raw_bytes().to_vec()));
+        out
     }
 
     /// Members currently in the conversation.
@@ -211,13 +227,24 @@ impl SecureLive {
             .collect()
     }
 
-    /// Frames telling peers about local changes. Call after [`Self::edit`].
+    /// Frames telling peers about local changes: one broadcast, however
+    /// many members there are. Call after [`Self::edit`].
     pub async fn flush(&self, auth: &ProjectAuth) -> Result<Vec<Vec<u8>>> {
+        let changes = std::mem::take(&mut *self.outgoing.lock().unwrap());
         let mut out = Vec::new();
-        for wire in self.owed(None) {
-            self.seal(auth, &wire, &mut out).await?;
+        if !changes.is_empty() {
+            self.seal(auth, &Wire::Changes(changes), &mut out).await?;
         }
         Ok(out)
+    }
+
+    /// Starts a fresh sync round with one peer: forgets what we believed it
+    /// had, so the opening message is a summary and not a resend.
+    fn resync(&self, peer: [u8; 32]) -> Vec<Wire> {
+        if let Some(peer) = self.peers.lock().unwrap().get_mut(&peer) {
+            peer.state = sync::State::new();
+        }
+        self.owed(Some(peer))
     }
 
     /// Takes one frame from the lane.
@@ -285,8 +312,6 @@ impl SecureLive {
                     match known {
                         Some(peer) => {
                             peer.heard = Instant::now();
-                            // Whatever was in flight has had its chance.
-                            peer.state.in_flight = false;
                             false
                         }
                         None => {
@@ -306,7 +331,43 @@ impl SecureLive {
                     // Introduce ourselves back, once, so it syncs with us too.
                     out.frames.extend(self.hello(auth).await?);
                 }
-                self.owed(Some(sender))
+                // Every hello is a chance to level up: a newcomer catches up,
+                // and a periodic one mends anything a broadcast lost.
+                self.resync(sender)
+            }
+            Wire::Changes(changes) => {
+                if payload.role < Role::Edit {
+                    return Ok(());
+                }
+                let (changed, gap) = {
+                    let mut doc = self.doc.lock().unwrap();
+                    let before = doc.get_heads();
+                    let changes = changes
+                        .iter()
+                        .map(|bytes| automerge::Change::try_from(bytes.as_slice()))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .std_context("decoding broadcast change")?;
+                    // Out of order is fine: automerge holds a change until
+                    // what it builds on arrives.
+                    doc.apply_changes(changes)
+                        .std_context("applying broadcast change")?;
+                    (
+                        doc.get_heads() != before,
+                        !doc.get_missing_deps(&[]).is_empty(),
+                    )
+                };
+                if let Some(peer) = self.peers.lock().unwrap().get_mut(&sender) {
+                    peer.heard = Instant::now();
+                }
+                if changed {
+                    out.events.push(Event::Changed);
+                }
+                if gap {
+                    // We missed something this builds on: ask its sender.
+                    self.resync(sender)
+                } else {
+                    Vec::new()
+                }
             }
             Wire::Sync { to, msg } => {
                 if to != self.me.0 {
@@ -347,11 +408,9 @@ impl SecureLive {
                 };
                 if changed {
                     out.events.push(Event::Changed);
-                    // Everyone else is now behind us.
-                    self.owed(None)
-                } else {
-                    self.owed(Some(sender))
                 }
+                // Only the two of us: others level with us on their own hello.
+                self.owed(Some(sender))
             }
         };
         for wire in reply {

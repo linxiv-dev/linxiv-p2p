@@ -797,6 +797,32 @@ impl ProjectAuth {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Every known project's members and roles, in a comparable form.
+    async fn membership_snapshot(&self) -> Vec<(String, Vec<([u8; 32], Role)>)> {
+        let mut projects: Vec<(String, ProjectIds)> = self
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, ids)| (id.clone(), *ids))
+            .collect();
+        projects.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out = Vec::with_capacity(projects.len());
+        for (id, ids) in projects {
+            let Some(doc) = self.keyhive.get_document(ids.doc).await else {
+                continue;
+            };
+            let members = doc.lock().await.transitive_members().await;
+            let mut members: Vec<([u8; 32], Role)> = members
+                .iter()
+                .map(|(member, (_, access))| (member.to_bytes(), Role::from(*access)))
+                .collect();
+            members.sort();
+            out.push((id, members));
+        }
+        out
+    }
+
     fn membership_changed(&self) {
         self.membership_gen
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -888,14 +914,19 @@ impl ProjectAuth {
     pub async fn ingest_events(&self, bytes: &[u8]) -> Result<()> {
         let events: Vec<StaticEvent<[u8; 32]>> =
             postcard::from_bytes(bytes).map_err(|e| anyerr!("malformed event bytes: {e}"))?;
+        let before = self.membership_snapshot().await;
         let stuck = self.keyhive.ingest_unsorted_static_events(events).await;
+        // Events arrive all the time (every sync swaps them); only an actual
+        // change of who holds which role is worth re-keying live senders for.
+        if self.membership_snapshot().await != before {
+            self.membership_changed();
+        }
         if !stuck.is_empty() {
             return Err(anyerr!(
                 "{} events still stuck on missing dependencies",
                 stuck.len()
             ));
         }
-        self.membership_changed();
         self.persist().await?;
         Ok(())
     }
