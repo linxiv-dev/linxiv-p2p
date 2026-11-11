@@ -231,6 +231,7 @@ async fn persistence_roundtrip() -> Result<()> {
     let state_dir = dir.path().join("alice-state");
     let bob_state_dir = dir.path().join("bob-state");
 
+    let unwritten: Vec<Vec<u8>>;
     let (member_id, bob_id, sealed) = {
         let alice = ProjectAuth::load_or_new(&alice_auth, &state_dir).await?;
         let bob = ProjectAuth::load_or_new(&bob_auth, &bob_state_dir).await?;
@@ -252,8 +253,25 @@ async fn persistence_roundtrip() -> Result<()> {
             bob.decrypt("proj", &sealed).await.unwrap(),
             b"durable secret"
         );
+        // Further seals under the standing key write nothing to disk...
+        let state = std::fs::read(state_dir.join("state.bin"))?;
+        let later = [
+            alice.encrypt("proj", b"second").await?,
+            alice.encrypt("proj", b"third").await?,
+        ];
+        assert_eq!(std::fs::read(state_dir.join("state.bin"))?, state);
+        unwritten = later.to_vec();
         (alice.member_id(), bob_id, sealed)
     };
+    // ...and still open after a restart, for the sealer and for a peer.
+    {
+        let alice = ProjectAuth::load_or_new(&alice_auth, &state_dir).await?;
+        let bob = ProjectAuth::load_or_new(&bob_auth, &bob_state_dir).await?;
+        for (sealed, plain) in unwritten.iter().zip([&b"second"[..], b"third"]) {
+            assert_eq!(alice.decrypt("proj", sealed).await.unwrap(), plain);
+            assert_eq!(bob.decrypt("proj", sealed).await.unwrap(), plain);
+        }
+    }
 
     // invitee side: the adopted project's group id survives a restart.
     {

@@ -1,0 +1,304 @@
+#![cfg(feature = "auth-keyhive")]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use automerge::{Automerge, ObjType, ROOT, ReadDoc, transaction::Transactable};
+use linxiv_p2p::{
+    DeviceIdentity, ShareNode, ShareTicket,
+    auth::{AuthIdentity, ProjectAuth, Role},
+    live_seal::is_sealed,
+    live_secure::{Event, SecureLive},
+};
+
+const CHANNEL: &str = "live-doc";
+
+type Heard = Arc<Mutex<Vec<(linxiv_p2p::MemberId, Vec<u8>)>>>;
+
+/// A member device: a p2p node dialed into the relay, its keyhive state, and
+/// its end of the encrypted document, wired together the way an app would.
+struct Member {
+    node: Arc<ShareNode>,
+    auth: Arc<ProjectAuth>,
+    live: Arc<SecureLive>,
+    id: linxiv_p2p::MemberId,
+    /// Ephemeral payloads received, with their verified sender.
+    heard: Heard,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Member {
+    async fn new(dir: &std::path::Path, name: &str) -> Result<(Self, AuthIdentity)> {
+        let device = DeviceIdentity::load_or_generate(dir.join(format!("{name}.iroh")))?;
+        let identity = AuthIdentity::load_or_generate(dir.join(format!("{name}.kh")))?;
+        let member = Self {
+            node: Arc::new(ShareNode::bind_local(&device).await?),
+            auth: Arc::new(ProjectAuth::new(&identity).await?),
+            live: Arc::new(SecureLive::new(
+                &identity,
+                "proj",
+                CHANNEL,
+                Automerge::new(),
+            )),
+            id: identity.member_id(),
+            heard: Arc::default(),
+            tasks: Vec::new(),
+        };
+        Ok((member, identity))
+    }
+
+    /// Dials the relay and starts pumping frames between lane and engine.
+    async fn connect(&mut self, ticket: &ShareTicket) {
+        let (node, ticket2) = (self.node.clone(), ticket.clone());
+        self.tasks
+            .push(tokio::spawn(async move { drop(node.live(&ticket2).await) }));
+        let (node, auth, live, heard) = (
+            self.node.clone(),
+            self.auth.clone(),
+            self.live.clone(),
+            self.heard.clone(),
+        );
+        let mut inbox = node.live_messages();
+        self.tasks.push(tokio::spawn(async move {
+            while let Ok(msg) = inbox.recv().await {
+                if !msg.is_remote() || !is_sealed(&msg.bytes) {
+                    continue;
+                }
+                let out = live.receive(&auth, &msg.bytes).await;
+                for frame in out.frames {
+                    node.live_send(CHANNEL, frame);
+                }
+                for event in out.events {
+                    if let Event::Ephemeral { sender, bytes } = event {
+                        heard.lock().unwrap().push((sender, bytes));
+                    }
+                }
+            }
+        }));
+        let node = self.node.clone();
+        eventually("session up", move || node.live_peers(CHANNEL) == 1).await;
+        self.send(self.live.hello(&self.auth).await.unwrap());
+    }
+
+    fn send(&self, frames: Vec<Vec<u8>>) {
+        for frame in frames {
+            self.node.live_send(CHANNEL, frame);
+        }
+    }
+
+    fn text(&self) -> String {
+        self.live.read(|doc| match doc.get(ROOT, "text").unwrap() {
+            Some((_, obj)) => doc.text(&obj).unwrap(),
+            None => String::new(),
+        })
+    }
+
+    /// Types `text` at the end and tells peers.
+    async fn type_text(&self, text: &str) {
+        self.live.edit(|doc| {
+            doc.transact(|tx| {
+                let obj = match tx.get(ROOT, "text")? {
+                    Some((_, obj)) => obj,
+                    None => tx.put_object(ROOT, "text", ObjType::Text)?,
+                };
+                let len = tx.length(&obj);
+                tx.splice_text(&obj, len, 0, text)
+            })
+            .map(|_| ())
+            .unwrap()
+        });
+        self.send(self.live.flush(&self.auth).await.unwrap());
+    }
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn eventually(what: &str, cond: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+/// Holds for a while: the thing must not happen.
+async fn never(what: &str, cond: impl Fn() -> bool) {
+    for _ in 0..40 {
+        assert!(!cond(), "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn admit(host: &Member, member: &Member, role: Role) -> Result<()> {
+    let id = host
+        .auth
+        .receive_contact_card(&member.auth.contact_card().await?)
+        .await?;
+    host.auth.add_member("proj", id, role).await?;
+    member
+        .auth
+        .ingest_events(&host.auth.export_events_for(id).await?)
+        .await?;
+    member
+        .auth
+        .adopt_project(
+            "proj",
+            host.auth.doc_id("proj").unwrap(),
+            host.auth.group_id("proj"),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Three members type into one document through a relay that is not a member
+/// and holds no key. The relay sees only sealed frames; a reader's edits and a
+/// revoked member's presence both stop counting.
+#[tokio::test(flavor = "multi_thread")]
+async fn members_sync_through_a_relay_that_cannot_read() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+
+    // The relay: a plain node serving an empty placeholder for the channel.
+    let relay_device = DeviceIdentity::load_or_generate(dir.path().join("relay.iroh"))?;
+    let relay = Arc::new(ShareNode::bind_local(&relay_device).await?);
+    relay.register(CHANNEL, Automerge::new());
+    let ticket = relay.ticket(CHANNEL)?;
+    let seen = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let tap = tokio::spawn({
+        let (mut inbox, seen) = (relay.live_messages(), seen.clone());
+        async move {
+            while let Ok(msg) = inbox.recv().await {
+                seen.lock().unwrap().push(msg.bytes.to_vec());
+            }
+        }
+    });
+
+    let (mut alice, _) = Member::new(dir.path(), "alice").await?;
+    let (mut bob, _) = Member::new(dir.path(), "bob").await?;
+    let (mut carol, _) = Member::new(dir.path(), "carol").await?;
+    alice.auth.create_project("proj").await?;
+    admit(&alice, &bob, Role::Edit).await?;
+    admit(&alice, &carol, Role::Read).await?;
+    assert_eq!(carol.live.role(&carol.auth).await, Some(Role::Read));
+
+    // Alice writes before anyone else is around; they catch up on joining.
+    alice.connect(&ticket).await;
+    alice.type_text("TOP-SECRET draft. ").await;
+    bob.connect(&ticket).await;
+    carol.connect(&ticket).await;
+    let (b, c) = (bob.live.clone(), carol.live.clone());
+    eventually("bob caught up", || !bob.text().is_empty()).await;
+    eventually("carol caught up", || !carol.text().is_empty()).await;
+    assert_eq!(bob.text(), "TOP-SECRET draft. ");
+    eventually("everyone knows everyone", move || {
+        b.peers().len() == 2 && c.peers().len() == 2
+    })
+    .await;
+
+    // Live typing, both ways, lands everywhere.
+    bob.type_text("Bob adds. ").await;
+    alice.type_text("Alice replies.").await;
+    for member in [&alice, &bob, &carol] {
+        eventually("converged", || {
+            let text = member.text();
+            text.contains("Bob adds. ") && text.contains("Alice replies.")
+        })
+        .await;
+    }
+    eventually("identical", || {
+        alice.text() == bob.text() && bob.text() == carol.text()
+    })
+    .await;
+    let agreed = alice.text();
+
+    // A reader can follow but not write: its edit stays on its own device.
+    carol.type_text("Carol scribbles.").await;
+    never("a reader's edit reached an editor", || {
+        alice.text().contains("Carol") || bob.text().contains("Carol")
+    })
+    .await;
+    assert_eq!(alice.text(), agreed);
+    // And it does not leave the editors asking for it forever: once the
+    // exchange has settled, the lane is silent.
+    let mut quiet = false;
+    for _ in 0..20 {
+        let before = seen.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        quiet = seen.lock().unwrap().len() == before;
+        if quiet {
+            break;
+        }
+    }
+    assert!(quiet, "sync kept chattering after a reader's edit");
+
+    // Ephemeral payloads arrive sealed, with a verified sender.
+    alice.send(
+        alice
+            .live
+            .ephemeral(&alice.auth, b"cursor@7".to_vec())
+            .await?,
+    );
+    let heard = bob.heard.clone();
+    eventually("bob hears alice's cursor", move || {
+        heard
+            .lock()
+            .unwrap()
+            .contains(&(alice.id, b"cursor@7".to_vec()))
+    })
+    .await;
+
+    // A document too big for one message still gets through, in parts.
+    let big: String = "lorem ipsum ".repeat(9_000); // ~108 KB, four parts
+    alice.type_text(&big).await;
+    eventually("big edit on bob", || bob.text().len() > 108_000).await;
+    assert_eq!(bob.text(), alice.text());
+
+    // Revoke bob. He stays connected to the relay, and goes dark.
+    alice.auth.revoke_member("proj", bob.id).await?;
+    alice.type_text(" After bob left.").await;
+    eventually("carol still follows", || {
+        carol.text().ends_with(" After bob left.")
+    })
+    .await;
+    never("a revoked member read new text", || {
+        bob.text().contains("After bob left")
+    })
+    .await;
+    // And he cannot write back in.
+    bob.type_text(" Bob again?").await;
+    never("a revoked member's edit was accepted", || {
+        alice.text().contains("Bob again") || carol.text().contains("Bob again")
+    })
+    .await;
+
+    // The relay carried all of it and could read none of it.
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.len() > 20,
+        "the relay saw the traffic ({})",
+        seen.len()
+    );
+    for frame in seen.iter() {
+        assert!(is_sealed(frame));
+        for secret in [
+            &b"TOP-SECRET"[..],
+            b"Bob adds",
+            b"Alice replies",
+            b"cursor@7",
+            b"lorem ipsum",
+        ] {
+            assert!(!frame.windows(secret.len()).any(|w| w == secret));
+        }
+    }
+    assert!(relay.doc(CHANNEL).unwrap().get(ROOT, "text")?.is_none());
+    tap.abort();
+    Ok(())
+}

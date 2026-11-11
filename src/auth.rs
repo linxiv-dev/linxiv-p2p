@@ -76,6 +76,11 @@ impl AuthIdentity {
     pub fn member_id(&self) -> MemberId {
         MemberId(self.signer.0.verifying_key().to_bytes())
     }
+
+    /// The signing half, for [`crate::live_seal`]'s per-frame signatures.
+    pub(crate) fn signing_key(&self) -> &SigningKey {
+        &self.signer.0
+    }
 }
 
 /// A keyhive individual, as raw Ed25519 verifying-key bytes.
@@ -330,6 +335,9 @@ pub struct ProjectAuth {
     /// flush-triggered encrypt can never land between a transition's legs
     /// and seal content in an epoch the member is keyed out of.
     transition_lock: AsyncMutex<()>,
+    /// Ticks whenever who-can-read may have changed here (grant, revoke,
+    /// role change, ingested events). Live sender keys re-wrap on it.
+    membership_gen: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for ProjectAuth {
@@ -357,6 +365,7 @@ impl ProjectAuth {
             dek: None,
             persist_lock: AsyncMutex::new(()),
             transition_lock: AsyncMutex::new(()),
+            membership_gen: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -432,6 +441,7 @@ impl ProjectAuth {
             dek: dek.copied(),
             persist_lock: AsyncMutex::new(()),
             transition_lock: AsyncMutex::new(()),
+            membership_gen: std::sync::atomic::AtomicU64::new(0),
         };
         // v1 plaintext loaded with a DEK: re-persist encrypted (one-time migration).
         if *version == STATE_FORMAT_VERSION && auth.dek.is_some() {
@@ -685,6 +695,7 @@ impl ProjectAuth {
             .add_member(agent, &group, role.into(), &[])
             .await
             .map_err(|e| anyerr!("adding member: {e}"))?;
+        self.membership_changed();
         self.persist().await?;
         Ok(())
     }
@@ -702,6 +713,7 @@ impl ProjectAuth {
             .revoke_member(member.identifier()?, true, &group)
             .await
             .map_err(|e| anyerr!("revoking member: {e}"))?;
+        self.membership_changed();
         let doc = self.doc_handle(project_id).await?;
         self.keyhive
             .force_pcs_update(doc)
@@ -758,6 +770,7 @@ impl ProjectAuth {
                 }
                 e => anyerr!("revoking member for role change: {e}"),
             })?;
+        self.membership_changed();
         // add_member persists, making revoke + re-grant durable in one
         // write. A failure (or cancellation) between the legs leaves the
         // member revoked but the epoch UNrotated — nothing they need is
@@ -775,6 +788,18 @@ impl ProjectAuth {
             self.persist().await?;
         }
         Ok(())
+    }
+
+    /// A counter that moves whenever membership may have changed on this
+    /// device. Equal readings mean nobody was added, removed or re-roled.
+    pub fn membership_gen(&self) -> u64 {
+        self.membership_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn membership_changed(&self) {
+        self.membership_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
     /// The member's effective access on the project (via group or direct),
@@ -802,9 +827,14 @@ impl ProjectAuth {
             .try_encrypt_content(doc, &content_ref, &vec![], content)
             .await
             .map_err(|e| anyerr!("encrypting content: {e}"))?;
-        // encryption can mint CGKA ops; without them archived, this ciphertext
-        // is undecryptable after a restart.
-        self.persist().await?;
+        // A seal mints a CGKA op only when the key tree has to move (the
+        // first seal after a membership change); without that op archived,
+        // the ciphertext is undecryptable after a restart. A seal under the
+        // standing key changes nothing worth writing, and skipping the write
+        // is what makes sealing cheap enough to do often.
+        if sealed.update_op().is_some() {
+            self.persist().await?;
+        }
         postcard::to_stdvec(sealed.encrypted_content())
             .map_err(|e| anyerr!("encoding sealed content: {e}"))
     }
@@ -865,6 +895,7 @@ impl ProjectAuth {
                 stuck.len()
             ));
         }
+        self.membership_changed();
         self.persist().await?;
         Ok(())
     }

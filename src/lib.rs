@@ -34,6 +34,12 @@ pub use auth::{
     AuthIdentity, DecryptError, DeviceBinding, MemberId, ProjectAuth, Role, SetRoleError,
 };
 
+#[cfg(feature = "auth-keyhive")]
+pub mod live_seal;
+
+#[cfg(feature = "auth-keyhive")]
+pub mod live_secure;
+
 #[cfg(feature = "sync-beelay")]
 pub mod beelay;
 

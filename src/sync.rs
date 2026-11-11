@@ -37,7 +37,8 @@ const LIVE_SYNC: u8 = 0;
 const LIVE_EPHEMERAL: u8 = 1;
 
 /// Largest ephemeral payload relayed; bigger ones are dropped on receipt.
-const MAX_EPHEMERAL: usize = 16 * 1024;
+/// Sealed document sync rides this lane and splits itself to fit.
+pub(crate) const MAX_EPHEMERAL: usize = 64 * 1024;
 
 /// An ephemeral message on a project's live sessions: never stored, never
 /// merged. Presence and cursors ride here.
@@ -606,7 +607,7 @@ impl ShareNode {
     }
 
     /// Sends an ephemeral message to every live peer of a project. Dropped,
-    /// not queued, when nobody is connected or it exceeds 16 KiB.
+    /// not queued, when nobody is connected or it exceeds 64 KiB.
     pub fn live_send(&self, project_id: &str, bytes: Vec<u8>) {
         if bytes.len() <= MAX_EPHEMERAL {
             let _ = self.live.ephemeral.send(LiveMessage {
