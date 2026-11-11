@@ -32,8 +32,9 @@ use crate::live_seal::{LiveSealer, Opened, Payload, Rejected};
 const PART: usize = crate::sync::MAX_EPHEMERAL / 2;
 /// Largest reassembled payload accepted.
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
-/// A peer not heard from for this long is dropped; hellos keep it alive.
-const PEER_TTL: Duration = Duration::from_secs(90);
+/// A peer not heard from for this long is dropped; hellos (every 20s) keep
+/// it alive, so this allows one to go missing.
+const PEER_TTL: Duration = Duration::from_secs(50);
 
 type Session = [u8; 8];
 
@@ -160,6 +161,14 @@ impl SecureLive {
         let mut peers = self.peers.lock().unwrap();
         peers.retain(|_, p| p.heard.elapsed() < PEER_TTL);
         peers.keys().map(|id| MemberId(*id)).collect()
+    }
+
+    /// Drops a member from the conversation at once (its session ended, or
+    /// it was removed) without waiting for it to time out. It is welcome
+    /// back with a hello.
+    pub fn forget(&self, member: MemberId) {
+        self.peers.lock().unwrap().remove(&member.0);
+        self.assembling.lock().unwrap().remove(&member.0);
     }
 
     /// This device's own role on the project, if it has one.
