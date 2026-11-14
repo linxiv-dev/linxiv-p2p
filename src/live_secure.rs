@@ -12,7 +12,7 @@
 //! [`SecureLive`] does no I/O. Feed it frames from the lane and send what it
 //! hands back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,8 @@ struct Assembly {
 }
 
 /// One device's end of an encrypted live document.
+// Lock order: doc, then peers, then outgoing or mine (`assembling` is never
+// nested). Never hold one across an await.
 pub struct SecureLive {
     sealer: LiveSealer,
     project: String,
@@ -107,6 +109,11 @@ pub struct SecureLive {
     peers: Mutex<HashMap<[u8; 32], Peer>>,
     /// One split payload in flight per sender.
     assembling: Mutex<HashMap<[u8; 32], Assembly>>,
+    /// The automerge actors [`Self::edit`] has written as: ours, as against
+    /// a peer's. Several, because a merged-in fork writes as its own.
+    // ponytail: in memory only. Edits typed before a restart are not known
+    // as ours afterwards; keep the actors with the saved doc if that bites.
+    mine: Mutex<HashSet<automerge::ActorId>>,
 }
 
 impl std::fmt::Debug for SecureLive {
@@ -128,6 +135,7 @@ impl SecureLive {
             outgoing: Mutex::default(),
             peers: Mutex::default(),
             assembling: Mutex::default(),
+            mine: Mutex::default(),
         }
     }
 
@@ -143,12 +151,15 @@ impl SecureLive {
 
     /// Changes the document. Follow with [`Self::flush`] to tell peers.
     pub fn edit<R>(&self, f: impl FnOnce(&mut Automerge) -> R) -> R {
-        // Lock order: doc, then outgoing.
         let mut doc = self.doc.lock().unwrap();
         let before = doc.get_heads();
         let out = f(&mut doc);
         // Exactly what `f` added: nothing from a peer can land mid-call.
         let made = doc.get_changes(&before);
+        self.mine
+            .lock()
+            .unwrap()
+            .extend(made.iter().map(|c| c.actor_id().clone()));
         self.outgoing
             .lock()
             .unwrap()
@@ -226,7 +237,6 @@ impl SecureLive {
 
     /// The sync messages owed to peers right now. `only` narrows it to one.
     fn owed(&self, only: Option<[u8; 32]>) -> Vec<Wire> {
-        // Lock order: doc, then peers.
         let doc = self.doc.lock().unwrap();
         let mut peers = self.peers.lock().unwrap();
         peers.retain(|_, p| p.heard.elapsed() < PEER_TTL);
@@ -252,6 +262,43 @@ impl SecureLive {
             self.seal(auth, &Wire::Changes(changes), &mut out).await?;
         }
         Ok(out)
+    }
+
+    /// Does the document hold edits of our own that the holder of `heads`
+    /// lacks, and nothing else it lacks? Never true for empty or unknown
+    /// heads: those say nothing about what was turned down.
+    fn only_ours_beyond(&self, doc: &Automerge, heads: &[automerge::ChangeHash]) -> bool {
+        if heads.is_empty() || heads.iter().any(|h| doc.get_change_by_hash(h).is_none()) {
+            return false;
+        }
+        let beyond = doc.get_changes(heads);
+        let mine = self.mine.lock().unwrap();
+        !beyond.is_empty() && beyond.iter().all(|c| mine.contains(c.actor_id()))
+    }
+
+    /// Did this device, no editor now, type what an editor at `heads` lacks?
+    /// Nobody will take that. The document is unlocked for the role lookup:
+    /// check [`Self::only_ours_beyond`] again under the lock.
+    async fn typed_as_reader(&self, auth: &ProjectAuth, heads: &[automerge::ChangeHash]) -> bool {
+        let unshared = self.only_ours_beyond(&self.doc.lock().unwrap(), heads);
+        unshared && self.role(auth).await.is_some_and(|role| role < Role::Edit)
+    }
+
+    /// Rewinds the document to `heads`, forgetting everything built on what
+    /// it held beyond them.
+    fn rewind(
+        &self,
+        doc: &mut Automerge,
+        peers: &mut HashMap<[u8; 32], Peer>,
+        heads: &[automerge::ChangeHash],
+    ) -> Result<()> {
+        *doc = doc.fork_at(heads).std_context("dropping own edits")?;
+        self.outgoing.lock().unwrap().clear();
+        // What peers were believed to have no longer holds.
+        for peer in peers.values_mut() {
+            peer.state = sync::State::new();
+        }
+        Ok(())
     }
 
     /// Starts a fresh sync round with one peer: forgets what we believed it
@@ -400,6 +447,7 @@ impl SecureLive {
                     // A reader may tell us what it has, not change the document.
                     msg.changes = Vec::<Vec<u8>>::new().into();
                 }
+                let turned_down = !reader && self.typed_as_reader(auth, &msg.heads).await;
                 let changed = {
                     let mut doc = self.doc.lock().unwrap();
                     if reader
@@ -417,6 +465,13 @@ impl SecureLive {
                         msg.heads = doc.get_heads();
                     }
                     let mut peers = self.peers.lock().unwrap();
+                    // Checked again: the document was unlocked meanwhile.
+                    let dropped = turned_down
+                        && peers.contains_key(&sender)
+                        && self.only_ours_beyond(&doc, &msg.heads);
+                    if dropped {
+                        self.rewind(&mut doc, &mut peers, &msg.heads)?;
+                    }
                     let Some(peer) = peers.get_mut(&sender) else {
                         // No hello yet: it will come, and sync restarts then.
                         return Ok(());
@@ -425,7 +480,7 @@ impl SecureLive {
                     let before = doc.get_heads();
                     doc.receive_sync_message(&mut peer.state, msg)
                         .std_context("applying sync message")?;
-                    doc.get_heads() != before
+                    dropped || doc.get_heads() != before
                 };
                 if changed {
                     out.events.push(Event::Changed);

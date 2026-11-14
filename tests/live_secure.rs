@@ -96,20 +96,23 @@ impl Member {
 
     /// Types `text` at the end and tells peers.
     async fn type_text(&self, text: &str) {
-        self.live.edit(|doc| {
-            doc.transact(|tx| {
-                let obj = match tx.get(ROOT, "text")? {
-                    Some((_, obj)) => obj,
-                    None => tx.put_object(ROOT, "text", ObjType::Text)?,
-                };
-                let len = tx.length(&obj);
-                tx.splice_text(&obj, len, 0, text)
-            })
-            .map(|_| ())
-            .unwrap()
-        });
+        self.live.edit(|doc| append(doc, text));
         self.send(self.live.flush(&self.auth).await.unwrap());
     }
+}
+
+/// Adds `text` at the end of `doc`'s text, creating it if need be.
+fn append(doc: &mut Automerge, text: &str) {
+    doc.transact(|tx| {
+        let obj = match tx.get(ROOT, "text")? {
+            Some((_, obj)) => obj,
+            None => tx.put_object(ROOT, "text", ObjType::Text)?,
+        };
+        let len = tx.length(&obj);
+        tx.splice_text(&obj, len, 0, text)
+    })
+    .map(|_| ())
+    .unwrap()
 }
 
 impl Drop for Member {
@@ -174,20 +177,7 @@ async fn a_missed_broadcast_is_repaired() -> Result<()> {
     shuttle(&alice, &bob, alice.live.hello(&alice.auth).await?).await;
     assert_eq!(bob.live.peers(), vec![alice.id]);
 
-    let edit = |text: &'static str| {
-        alice.live.edit(|doc| {
-            doc.transact(|tx| {
-                let obj = match tx.get(ROOT, "text")? {
-                    Some((_, obj)) => obj,
-                    None => tx.put_object(ROOT, "text", ObjType::Text)?,
-                };
-                let len = tx.length(&obj);
-                tx.splice_text(&obj, len, 0, text)
-            })
-            .map(|_| ())
-            .unwrap()
-        })
-    };
+    let edit = |text: &'static str| alice.live.edit(|doc| append(doc, text));
     edit("first ");
     let lost = alice.live.flush(&alice.auth).await?;
     assert!(!lost.is_empty());
@@ -244,6 +234,109 @@ async fn admit(host: &Member, member: &Member, role: Role) -> Result<()> {
             host.auth.group_id("proj"),
         )
         .await?;
+    Ok(())
+}
+
+/// An editor demoted while typing: what it typed before it knew is discarded
+/// by everyone else, so it must not linger on its own screen either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demoted_editor_drops_what_nobody_took() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let relay_device = DeviceIdentity::load_or_generate(dir.path().join("relay.iroh"))?;
+    let relay = Arc::new(ShareNode::bind_local(&relay_device).await?);
+    relay.register(CHANNEL, Automerge::new());
+    let ticket = relay.ticket(CHANNEL)?;
+
+    let (mut alice, _) = Member::new(dir.path(), "alice").await?;
+    let (mut bob, _) = Member::new(dir.path(), "bob").await?;
+    let (mut carol, _) = Member::new(dir.path(), "carol").await?;
+    alice.auth.create_project("proj").await?;
+    admit(&alice, &bob, Role::Edit).await?;
+    admit(&alice, &carol, Role::Edit).await?;
+    alice.connect(&ticket).await;
+    alice.type_text("Draft. ").await;
+    bob.connect(&ticket).await;
+    eventually("bob caught up", || bob.text() == "Draft. ").await;
+    bob.type_text("Bob, as an editor. ").await;
+    eventually("converged", || {
+        alice.text() == bob.text() && alice.text().contains("Bob, as")
+    })
+    .await;
+
+    // Alice demotes bob; he types once more before the news reaches him.
+    // (Once through a merged-in fork, which writes as its own actor, as a
+    // post on a stale base does: the engine must know that as his too.)
+    alice.auth.set_role("proj", bob.id, Role::Read).await?;
+    bob.type_text("Ghost. ").await;
+    bob.live.edit(|doc| {
+        let mut fork = doc.fork_at(&doc.get_heads()).unwrap();
+        append(&mut fork, "Ghost two.");
+        doc.merge(&mut fork).unwrap();
+    });
+    bob.send(bob.live.flush(&bob.auth).await?);
+    never("a demoted member's edit was accepted", || {
+        alice.text().contains("Ghost")
+    })
+    .await;
+    assert!(bob.text().contains("Ghost"));
+
+    // He learns his role, and says hello.
+    bob.auth
+        .ingest_events(&alice.auth.export_events_for(bob.id).await?)
+        .await?;
+    assert_eq!(bob.live.role(&bob.auth).await, Some(Role::Read));
+    carol.connect(&ticket).await;
+    bob.send(bob.live.hello(&bob.auth).await?);
+    eventually("the ghost is gone", || bob.text() == alice.text()).await;
+    eventually("carol caught up", || carol.text() == alice.text()).await;
+
+    // What he typed while an editor stays, and he still follows.
+    assert!(bob.text().contains("Bob, as an editor. "));
+    alice.type_text("More. ").await;
+    eventually("bob still follows", || bob.text() == alice.text()).await;
+    assert!(bob.text().ends_with("More. "));
+
+    // Promoted again, he types again, and hellos cost him none of it.
+    alice.auth.set_role("proj", bob.id, Role::Edit).await?;
+    bob.auth
+        .ingest_events(&alice.auth.export_events_for(bob.id).await?)
+        .await?;
+    bob.live.edit(|doc| append(doc, "Back."));
+    // Not yet broadcast: alice levels with him while only he has it.
+    bob.send(bob.live.hello(&bob.auth).await?);
+    never("an editor's unsent typing was dropped", || {
+        !bob.text().ends_with("Back.")
+    })
+    .await;
+    bob.send(bob.live.flush(&bob.auth).await?);
+    for member in [&alice, &carol] {
+        eventually("his edit counts again", || member.text() == bob.text()).await;
+    }
+    Ok(())
+}
+
+/// A reader whose whole document is its own typing meets an editor who has
+/// nothing yet. "You lack all of mine" is not "you turned all of mine down".
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_editor_costs_a_reader_nothing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (alice, _) = Member::new(dir.path(), "alice").await?;
+    let (bob, _) = Member::new(dir.path(), "bob").await?;
+    alice.auth.create_project("proj").await?;
+    admit(&alice, &bob, Role::Edit).await?;
+    bob.live.edit(|doc| append(doc, "All mine."));
+    alice.auth.set_role("proj", bob.id, Role::Read).await?;
+    bob.auth
+        .ingest_events(&alice.auth.export_events_for(bob.id).await?)
+        .await?;
+    assert_eq!(bob.live.role(&bob.auth).await, Some(Role::Read));
+
+    // They meet and level: alice, with no document yet, tells him so.
+    shuttle(&alice, &bob, alice.live.hello(&alice.auth).await?).await;
+    assert_eq!(bob.live.peers(), vec![alice.id]);
+    assert_eq!(alice.live.peers(), vec![bob.id]);
+    assert_eq!(alice.text(), "", "a reader's edits are not taken");
+    assert_eq!(bob.text(), "All mine.");
     Ok(())
 }
 
